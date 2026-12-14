@@ -1,0 +1,577 @@
+From: Petr Štetiar <ynezz@true.cz>
+Subject: [PATCH] adbsign: add external --sign-cmd and --list-keys support
+
+apk-tools 3.0.5 can only sign ADB indexes with a local PEM private key
+file via --sign-key, which prevents delegating signature generation to a
+hardware token or host-side signing daemon.
+
+Rebase Alpine apk-tools MR !340 onto 3.0.5 to add --sign-cmd and
+adbsign --list-keys, and harden its error paths so failed or partial
+signing never corrupts existing indexes or succeeds silently:
+
+- src/apk.c: restore missing break after OPT_GENERATION_sign_key so
+  --sign-key does not fall through into --sign-cmd.
+- src/adb.c: initialize signed_once, reject empty helper output
+  (siglen == 0) with -APKE_SIGNATURE_INVALID, fix adb_c_block() error
+  precedence, call _exit(127) on execve() failure, validate fmemopen /
+  fflush / ferror / ftell bounds, and close out.out on all error paths.
+- src/process.c: adapt to 3.0.5 apk_process_init() and buf_process(),
+  apply raw_capture only to stdout, flag buffer overflow as -EFBIG, and
+  close pipe descriptors on fork() failure.
+- src/app_adbsign.c: reset signatures_written and compression spec per
+  file, check IS_ERR(is) before opening output, and return error count.
+- src/io_gunzip.c and src/io_zstd.c: propagate stream cancellation via
+  apk_ostream_close_error() so failed signing leaves the original file
+  untouched byte-for-byte.
+
+Signed-off-by: Petr Štetiar <ynezz@true.cz>
+Upstream-Status: Submitted [https://gitlab.alpinelinux.org/alpine/apk-tools/-/merge_requests/340]
+---
+diff -ruN --no-dereference a/doc/apk.8.scd b/doc/apk.8.scd
+--- a/doc/apk.8.scd	2026-02-25 13:15:59.000000000 +0100
++++ b/doc/apk.8.scd	2026-12-13 21:27:45.123095964 +0100
+@@ -346,6 +346,9 @@
+ *--sign-key* _KEYFILE_
+ 	Sign the file with a private key in the specified _KEYFILE_.
+ 
++*--sign-cmd* _SIGNCMD_
++	Sign the file using external signing executable _SIGNCMD_ for all trusted keys.
++
+ # ENVIRONMENT
+ 
+ *APK_CONFIG*
+diff -ruN --no-dereference a/doc/apk-adbsign.8.scd b/doc/apk-adbsign.8.scd
+--- a/doc/apk-adbsign.8.scd	2026-02-25 13:15:59.000000000 +0100
++++ b/doc/apk-adbsign.8.scd	2026-12-13 21:27:45.100095632 +0100
+@@ -20,3 +20,6 @@
+ 
+ *--reset-signatures*
+ 	Remove all existing signatures.
++
++*--list-keys*
++	List trusted keys and their IDs.
+diff -ruN --no-dereference a/src/adb.c b/src/adb.c
+--- a/src/adb.c	2026-02-25 13:15:59.000000000 +0100
++++ b/src/adb.c	2026-12-13 21:19:58.332364626 +0100
+@@ -2,6 +2,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <errno.h>
++#include <unistd.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <sys/uio.h>
+@@ -10,6 +11,8 @@
+ #include "apk_blob.h"
+ #include "apk_trust.h"
+ #include "apk_extract.h"
++#include "apk_process.h"
++#include "apk_context.h"
+ 
+ static char padding_zeroes[ADB_BLOCK_ALIGNMENT] = {0};
+ 
+@@ -1318,7 +1321,7 @@
+ 		struct adb_sign_v0 v0;
+ 		unsigned char buf[ADB_MAX_SIGNATURE_LEN];
+ 	} sig;
+-	struct apk_trust_key *tkey;
++	struct apk_trust_key *tkey, *tkey_tmp;
+ 	apk_blob_t md;
+ 	size_t siglen;
+ 	int r;
+@@ -1331,6 +1334,7 @@
+ 	r = adb_digest_adb(vfy, APK_DIGEST_SHA512, db->adb, &md);
+ 	if (r) return r;
+ 
++	// sign with all private keys
+ 	list_for_each_entry(tkey, &trust->private_key_list, key_node) {
+ 		sig.v0 = (struct adb_sign_v0) {
+ 			.hdr.sign_ver = 0,
+@@ -1348,12 +1352,121 @@
+ 		r = adb_c_block(os, ADB_BLOCK_SIG, APK_BLOB_PTR_LEN((char*) &sig, sizeof(sig.v0) + siglen));
+ 		if (r < 0) goto err;
+ 	}
++
++	// sign through external sign-cmd for every unique trusted key (required-key semantics)
++	if (trust->ac && trust->ac->signcmd) {
++		bool signed_once = false;
++		list_for_each_entry(tkey, &trust->trusted_key_list, key_node) {
++			list_for_each_entry(tkey_tmp, &trust->trusted_key_list, key_node) {
++				if (memcmp(tkey->key.id, tkey_tmp->key.id, sizeof tkey->key.id) == 0)
++					break;
++			}
++			// deduplicate identical key IDs
++			if (tkey != tkey_tmp) continue;
++
++			sig.v0 = (struct adb_sign_v0) {
++				.hdr.sign_ver = 0,
++				.hdr.hash_alg = APK_DIGEST_SHA512,
++			};
++			memcpy(sig.v0.id, tkey->key.id, sizeof(sig.v0.id));
++
++			siglen = sizeof sig.buf - sizeof sig.v0;
++
++			r = adb_call_signer(trust, db->schema, &sig.v0, md, &siglen);
++			if (r != 0) goto err;
++			if (siglen == 0) {
++				r = -APKE_SIGNATURE_INVALID;
++				goto err;
++			}
++
++			signed_once = true;
++			if (apk_verify_start(&trust->dctx, APK_DIGEST_SHA512, &tkey->key) != 0 ||
++			    adb_digest_v0_signature(&trust->dctx, db->schema, &sig.v0, md) != 0 ||
++			    apk_verify(&trust->dctx, sig.v0.sig, siglen) != 0) {
++				r = -APKE_SIGNATURE_UNTRUSTED;
++				goto err;
++			}
++			r = adb_c_block(os, ADB_BLOCK_SIG, APK_BLOB_PTR_LEN((char*) &sig, sizeof(sig.v0) + siglen));
++			if (r < 0) goto err;
++		}
++		if (!signed_once) {
++			r = -APKE_SIGNATURE_INVALID;
++			goto err;
++		}
++	}
+ 	return 0;
+ err:
+ 	apk_ostream_cancel(os, r);
+ 	return r;
+ }
+ 
++int adb_call_signer(struct apk_trust *trust, uint32_t schema, struct adb_sign_v0 *sig0, apk_blob_t md, size_t *siglen)
++{
++	struct apk_process p;
++	struct apk_out out = {0};
++	const char *argv0 = trust->ac->signcmd;
++	size_t max_siglen = *siglen;
++	long pos;
++	int r;
++
++	out.verbosity = 1;
++	out.progress_char = ".";
++	out.out = fmemopen(sig0->sig, max_siglen, "w");
++	if (!out.out) return -errno;
++	out.err = trust->ac->out.err;
++
++	schema = htole32(schema);
++	char buf[sizeof schema + sizeof *sig0 + md.len];
++	memcpy(buf, &schema, sizeof schema);
++	memcpy(buf + sizeof schema, sig0, sizeof *sig0);
++	memcpy(buf + sizeof schema + sizeof *sig0, md.ptr, md.len);
++
++	struct apk_istream is;
++	apk_istream_from_blob(&is, APK_BLOB_BUF(buf));
++
++	r = apk_process_init(&p, argv0, "", &out, &is);
++	if (r != 0) {
++		fclose(out.out);
++		return r > 0 ? -r : r;
++	}
++
++	pid_t pid = apk_process_fork(&p);
++	if (pid < 0) {
++		r = -errno;
++		fclose(out.out);
++		return r;
++	}
++	if (pid == 0) {
++		char kid[sizeof(sig0->id) * 2 + 1];
++		apk_blob_t kidb = APK_BLOB_BUF(kid);
++		apk_blob_push_hexdump(&kidb, APK_BLOB_BUF(sig0->id));
++		kid[sizeof(kid) - 1] = '\0';
++		const char *argv[] = { argv0, apk_digest_alg_str(sig0->hdr.hash_alg), kid, NULL };
++		execve(argv0, (char * const *) argv, environ);
++		_exit(127);
++	}
++
++	r = apk_process_run_raw(&p);
++	if (r != 0) {
++		fclose(out.out);
++		if (r == -1 || r == -2) return -APKE_SIGNATURE_GEN_FAILURE;
++		return r > 0 ? -r : r;
++	}
++	if (fflush(out.out) == EOF || ferror(out.out)) {
++		fclose(out.out);
++		return -APKE_SIGNATURE_GEN_FAILURE;
++	}
++	pos = ftell(out.out);
++	if (pos < 0 || (size_t) pos > max_siglen) {
++		fclose(out.out);
++		return -APKE_SIGNATURE_GEN_FAILURE;
++	}
++	if (fclose(out.out) == EOF) return -errno;
++	*siglen = (size_t) pos;
++
++	return 0;
++}
++
+ int adb_trust_verify_signature(struct apk_trust *trust, struct adb *db, struct adb_verify_ctx *vfy, apk_blob_t sigb)
+ {
+ 	struct apk_trust_key *tkey;
+diff -ruN --no-dereference a/src/adb.h b/src/adb.h
+--- a/src/adb.h	2026-02-25 13:15:59.000000000 +0100
++++ b/src/adb.h	2026-12-13 21:19:58.249363429 +0100
+@@ -284,6 +284,7 @@
+ 
+ int adb_trust_write_signatures(struct apk_trust *trust, struct adb *db, struct adb_verify_ctx *vfy, struct apk_ostream *os);
+ int adb_trust_verify_signature(struct apk_trust *trust, struct adb *db, struct adb_verify_ctx *vfy, apk_blob_t sigb);
++int adb_call_signer(struct apk_trust *trust, uint32_t schema, struct adb_sign_v0 *sig0, apk_blob_t md, size_t *siglen);
+ 
+ /* SAX style event based handling of ADB */
+ 
+diff -ruN --no-dereference a/src/apk.c b/src/apk.c
+--- a/src/apk.c	2026-02-25 13:15:59.000000000 +0100
++++ b/src/apk.c	2026-12-13 21:19:58.282363905 +0100
+@@ -267,7 +267,8 @@
+ 
+ #define GENERATION_OPTIONS(OPT) \
+ 	OPT(OPT_GENERATION_compression,	APK_OPT_ARG APK_OPT_SH("c") "compression") \
+-	OPT(OPT_GENERATION_sign_key,	APK_OPT_ARG "sign-key")
++	OPT(OPT_GENERATION_sign_key,	APK_OPT_ARG "sign-key") \
++	OPT(OPT_GENERATION_sign_cmd,	APK_OPT_ARG "sign-cmd")
+ 
+ APK_OPTIONS(optgroup_generation_desc, GENERATION_OPTIONS);
+ 
+@@ -291,6 +292,17 @@
+ 		}
+ 		list_add_tail(&key->key_node, &trust->private_key_list);
+ 		break;
++	case OPT_GENERATION_sign_cmd:
++		if (access(optarg, F_OK) == -1) {
++			apk_err(out, "Signing command is not accessible: %s", optarg);
++			return -EINVAL;
++		}
++		if (access(optarg, X_OK) == -1) {
++			apk_err(out, "Signing command must be executable: %s", optarg);
++			return -EINVAL;
++		}
++		ac->signcmd = optarg;
++		break;
+ 	default:
+ 		return -ENOTSUP;
+ 	}
+diff -ruN --no-dereference a/src/apk_context.h b/src/apk_context.h
+--- a/src/apk_context.h	2026-02-25 13:15:59.000000000 +0100
++++ b/src/apk_context.h	2026-12-13 21:19:58.203362766 +0100
+@@ -73,6 +73,7 @@
+ 	const char *repositories_file;
+ 	const char *uvol;
+ 	const char *apknew_suffix;
++	const char *signcmd;
+ 	apk_blob_t default_pkgname_spec;
+ 	apk_blob_t default_reponame_spec;
+ 	apk_blob_t default_cachename_spec;
+diff -ruN --no-dereference a/src/apk_process.h b/src/apk_process.h
+--- a/src/apk_process.h	2026-02-25 13:15:59.000000000 +0100
++++ b/src/apk_process.h	2026-12-13 21:19:58.235363227 +0100
+@@ -23,6 +23,7 @@
+ 	apk_blob_t is_blob;
+ 	int status;
+ 	unsigned int is_eof : 1;
++	unsigned int raw_overflow : 1;
+ 	struct buf {
+ 		uint16_t len;
+ 		uint8_t buf[1022];
+@@ -33,5 +34,6 @@
+ pid_t apk_process_fork(struct apk_process *p);
+ int apk_process_spawn(struct apk_process *p, const char *path, char * const* argv, char * const* env);
+ int apk_process_run(struct apk_process *p);
++int apk_process_run_raw(struct apk_process *p);
+ int apk_process_cleanup(struct apk_process *p);
+ struct apk_istream *apk_process_istream(char * const* argv, struct apk_out *out, const char *argv0);
+diff -ruN --no-dereference a/src/apk_trust.h b/src/apk_trust.h
+--- a/src/apk_trust.h	2026-02-25 13:15:59.000000000 +0100
++++ b/src/apk_trust.h	2026-12-13 21:19:58.217362968 +0100
+@@ -17,11 +17,14 @@
+ 
+ };
+ 
++struct apk_ctx;
++
+ struct apk_trust {
+ 	struct apk_digest_ctx dctx;
+ 	struct list_head trusted_key_list;
+ 	struct list_head private_key_list;
+ 	unsigned int allow_untrusted : 1;
++	struct apk_ctx *ac;
+ };
+ 
+ void apk_trust_init(struct apk_trust *trust);
+diff -ruN --no-dereference a/src/app_adbsign.c b/src/app_adbsign.c
+--- a/src/app_adbsign.c	2026-02-25 13:15:59.000000000 +0100
++++ b/src/app_adbsign.c	2026-12-13 21:32:49.793489452 +0100
+@@ -16,10 +16,12 @@
+ 
+ 	unsigned int reset_signatures : 1;
+ 	unsigned int signatures_written : 1;
++	unsigned int list_keys : 1;
+ };
+ 
+ #define ADBSIGN_OPTIONS(OPT) \
+-	OPT(OPT_ADBSIGN_reset_signatures,	"reset-signatures")
++	OPT(OPT_ADBSIGN_reset_signatures,	"reset-signatures") \
++	OPT(OPT_ADBSIGN_list_keys,		"list-keys")
+ 
+ APK_OPTIONS(adbsign_options_desc, ADBSIGN_OPTIONS);
+ 
+@@ -31,6 +33,9 @@
+ 	case OPT_ADBSIGN_reset_signatures:
+ 		ctx->reset_signatures = 1;
+ 		break;
++	case OPT_ADBSIGN_list_keys:
++		ctx->list_keys = 1;
++		break;
+ 	default:
+ 		return -ENOTSUP;
+ 	}
+@@ -78,30 +83,58 @@
+ 		return PTR_ERR(os);
+ 	}
+ 	ctx->os = os;
++	ctx->signatures_written = 0;
+ 	memset(&ctx->vfy, 0, sizeof ctx->vfy);
+-	r = adb_m_process(&ctx->db, is, 0, &ctx->ac->trust, NULL, process_block);
++	r = adb_m_process(&ctx->db, is, 0, apk_ctx_get_trust(ctx->ac), NULL, process_block);
+ 	if (r == 0) r = process_signatures(ctx);
+ 	adb_free(&ctx->db);
+ 	return apk_ostream_close_error(os, r);
+ }
+ 
++static int adbsign_list_keys(struct apk_ctx *ac)
++{
++	struct apk_trust_key *tkey;
++	struct apk_out *out = &ac->out;
++	struct apk_trust *trust = apk_ctx_get_trust(ac);
++
++	list_for_each_entry(tkey, &trust->trusted_key_list, key_node) {
++		char kid[(sizeof tkey->key.id) * 2];
++		apk_blob_t kidb = APK_BLOB_BUF(kid);
++		apk_blob_push_hexdump(&kidb, APK_BLOB_BUF(tkey->key.id));
++		apk_out(out, "%s\t" BLOB_FMT, tkey->filename, BLOB_PRINTF(APK_BLOB_BUF(kid)));
++	}
++	return 0;
++}
++
+ static int adbsign_main(void *pctx, struct apk_ctx *ac, struct apk_string_array *args)
+ {
+ 	struct apk_out *out = &ac->out;
+ 	struct sign_ctx *ctx = pctx;
+ 	struct adb_compression_spec spec;
+-	int r;
++	int r, errors = 0;
++
++	if (ctx->list_keys)
++		return adbsign_list_keys(ac);
+ 
+ 	ctx->ac = ac;
+ 	apk_array_foreach_item(arg, args) {
++		spec = (struct adb_compression_spec){0};
+ 		struct apk_istream *is = adb_decompress(apk_istream_from_file_mmap(AT_FDCWD, arg), &spec);
++		if (IS_ERR(is)) {
++			apk_err(out, "%s: %s", arg, apk_error_str(PTR_ERR(is)));
++			errors++;
++			continue;
++		}
+ 		if (ac->compspec.alg || ac->compspec.level) spec = ac->compspec;
+ 		struct apk_ostream *os = adb_compress(apk_ostream_to_file(AT_FDCWD, arg, 0644), &spec);
+ 		r = adbsign_resign(ctx, is, os);
+-		if (r) apk_err(out, "%s: %s", arg, apk_error_str(r));
++		if (r) {
++			apk_err(out, "%s: %s", arg, apk_error_str(r));
++			errors++;
++		}
+ 	}
+ 
+-	return 0;
++	return errors;
+ }
+ 
+ static struct apk_applet apk_adbsign = {
+diff -ruN --no-dereference a/src/context.c b/src/context.c
+--- a/src/context.c	2026-02-25 13:15:59.000000000 +0100
++++ b/src/context.c	2026-12-13 21:19:58.262363617 +0100
+@@ -23,12 +23,14 @@
+ 	apk_string_array_init(&ac->script_environment);
+ 	apk_string_array_init(&ac->preupgrade_deps);
+ 	apk_trust_init(&ac->trust);
++	ac->trust.ac = ac;
+ 	apk_out_reset(&ac->out);
+ 	ac->out.out = stdout;
+ 	ac->out.err = stderr;
+ 	ac->out.verbosity = 1;
+ 	ac->cache_max_age = 4*60*60; /* 4 hours default */
+ 	apk_id_cache_init(&ac->id_cache, -1);
++	ac->signcmd = NULL;
+ 	ac->root_fd = -1;
+ 	ac->legacy_info = 1;
+ 	ac->root_tmpfs = APK_AUTO;
+diff -ruN --no-dereference a/src/io_gunzip.c b/src/io_gunzip.c
+--- a/src/io_gunzip.c	2026-02-25 13:15:59.000000000 +0100
++++ b/src/io_gunzip.c	2026-12-13 21:32:49.752488860 +0100
+@@ -219,15 +219,17 @@
+ 	size_t have;
+ 	int r, rc = os->rc;
+ 
+-	do {
+-		gos->zs.avail_out = sizeof(buffer);
+-		gos->zs.next_out = buffer;
+-		r = deflate(&gos->zs, Z_FINISH);
+-		have = sizeof(buffer) - gos->zs.avail_out;
+-		if (apk_ostream_write(gos->output, buffer, have) < 0)
+-			break;
+-	} while (r == Z_OK);
+-	r = apk_ostream_close(gos->output);
++	if (rc == 0) {
++		do {
++			gos->zs.avail_out = sizeof(buffer);
++			gos->zs.next_out = buffer;
++			r = deflate(&gos->zs, Z_FINISH);
++			have = sizeof(buffer) - gos->zs.avail_out;
++			if (apk_ostream_write(gos->output, buffer, have) < 0)
++				break;
++		} while (r == Z_OK);
++	}
++	r = apk_ostream_close_error(gos->output, rc);
+ 	deflateEnd(&gos->zs);
+ 	free(gos);
+ 
+diff -ruN --no-dereference a/src/io_zstd.c b/src/io_zstd.c
+--- a/src/io_zstd.c	2026-02-25 13:15:59.000000000 +0100
++++ b/src/io_zstd.c	2026-12-13 21:32:49.769489106 +0100
+@@ -167,20 +167,25 @@
+ {
+ 	struct apk_zstd_ostream *os = container_of(output, struct apk_zstd_ostream, os);
+ 	ZSTD_inBuffer inp = {NULL, 0, 0};
+-	size_t rem;
++	size_t rem = 0;
+ 	int r, rc = output->rc;
+ 
+-	do {
+-		ZSTD_outBuffer outp = {os->buf_out, os->buf_outsize, 0};
+-		rem = ZSTD_compressStream2(os->ctx, &outp, &inp, ZSTD_e_end);
++	if (rc == 0) {
++		do {
++			ZSTD_outBuffer outp = {os->buf_out, os->buf_outsize, 0};
++			rem = ZSTD_compressStream2(os->ctx, &outp, &inp, ZSTD_e_end);
+ 
+-		if (ZSTD_isError(rem)) break;
++			if (ZSTD_isError(rem)) {
++				rc = -EIO;
++				break;
++			}
+ 
+-		if (outp.pos && apk_ostream_write(os->output, os->buf_out, outp.pos) < 0)
+-			break;
+-	} while (rem != 0);
++			if (outp.pos && apk_ostream_write(os->output, os->buf_out, outp.pos) < 0)
++				break;
++		} while (rem != 0);
++	}
+ 
+-	r = apk_ostream_close(os->output);
++	r = apk_ostream_close_error(os->output, rc);
+ 	ZSTD_freeCCtx(os->ctx);
+ 	free(os);
+ 
+diff -ruN --no-dereference a/src/process.c b/src/process.c
+--- a/src/process.c	2026-02-25 13:15:59.000000000 +0100
++++ b/src/process.c	2026-12-13 21:19:58.313364352 +0100
+@@ -110,9 +110,24 @@
+ 	}
+ }
+ 
+-static int buf_process(struct buf *b, int fd, struct apk_out *out, const char *prefix, struct apk_process *p)
++static int buf_process(struct buf *b, int fd, struct apk_out *out, const char *prefix, struct apk_process *p, bool raw_capture)
+ {
+ 	ssize_t n = read(fd, &b->buf[b->len], sizeof b->buf - b->len);
++	if (n < 0) {
++		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
++			return 1;
++		return 0;
++	}
++	if (raw_capture) {
++		if (n > 0) {
++			b->len += n;
++			if (fwrite(b->buf, 1, b->len, out->out) != b->len)
++				p->raw_overflow = 1;
++			b->len = 0;
++			return 1;
++		}
++		return 0;
++	}
+ 	if (n > 0) b->len += n;
+ 
+ 	uint8_t *pos, *lf, *end = &b->buf[b->len];
+@@ -136,7 +151,17 @@
+ pid_t apk_process_fork(struct apk_process *p)
+ {
+ 	pid_t pid = fork();
+-	if (pid < 0) return pid;
++	if (pid < 0) {
++		int saved_errno = errno;
++		close_fd(&p->pipe_stdin[0]);
++		close_fd(&p->pipe_stdin[1]);
++		close_fd(&p->pipe_stdout[0]);
++		close_fd(&p->pipe_stdout[1]);
++		close_fd(&p->pipe_stderr[0]);
++		close_fd(&p->pipe_stderr[1]);
++		errno = saved_errno;
++		return pid;
++	}
+ 	if (pid == 0) {
+ 		dup2(p->pipe_stdin[0], STDIN_FILENO);
+ 		dup2(p->pipe_stdout[1], STDOUT_FILENO);
+@@ -172,7 +197,7 @@
+ 	return -r;
+ }
+ 
+-static int apk_process_handle(struct apk_process *p, bool break_on_stdout)
++static int apk_process_handle(struct apk_process *p, bool break_on_stdout, bool raw_capture)
+ {
+ 	struct pollfd fds[3] = {
+ 		{ .fd = p->pipe_stdout[0], .events = POLLIN },
+@@ -183,13 +208,13 @@
+ 	while (fds[0].fd >= 0 || fds[1].fd >= 0 || fds[2].fd >= 0) {
+ 		if (poll(fds, ARRAY_SIZE(fds), -1) <= 0) continue;
+ 		if (fds[0].revents && !break_on_stdout) {
+-			if (!buf_process(&p->buf_stdout, p->pipe_stdout[0], p->out, NULL, p)) {
++			if (!buf_process(&p->buf_stdout, p->pipe_stdout[0], p->out, NULL, p, raw_capture)) {
+ 				fds[0].fd = -1;
+ 				close_fd(&p->pipe_stdout[0]);
+ 			}
+ 		}
+ 		if (fds[1].revents) {
+-			if (!buf_process(&p->buf_stderr, p->pipe_stderr[0], p->out, APK_OUT_FLUSH, p)) {
++			if (!buf_process(&p->buf_stderr, p->pipe_stderr[0], p->out, APK_OUT_FLUSH, p, false)) {
+ 				fds[1].fd = -1;
+ 				close_fd(&p->pipe_stderr[0]);
+ 			}
+@@ -224,9 +249,17 @@
+ 	return apk_process_cleanup(p);
+ }
+ 
++int apk_process_run_raw(struct apk_process *p)
++{
++	int r = apk_process_handle(p, false, true);
++	if (r != 0) return r;
++	if (p->raw_overflow) return -EFBIG;
++	return 0;
++}
++
+ int apk_process_run(struct apk_process *p)
+ {
+-	return apk_process_handle(p, false);
++	return apk_process_handle(p, false, false);
+ }
+ 
+ int apk_process_cleanup(struct apk_process *p)
+@@ -278,7 +311,7 @@
+ 	struct apk_process_istream *pis = container_of(is, struct apk_process_istream, is);
+ 	ssize_t r;
+ 
+-	r = apk_process_handle(&pis->proc, true);
++	r = apk_process_handle(&pis->proc, true, false);
+ 	if (r <= 0) return process_translate_status(pis->proc.status);
+ 
+ 	r = read(pis->proc.pipe_stdout[0], ptr, size);
